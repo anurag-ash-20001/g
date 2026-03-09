@@ -1,0 +1,1508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>K8s eBPF Tail Latency Observatory</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&family=Syne:wght@400;600;700;800&display=swap');
+
+  :root {
+    --bg-void: #050810;
+    --bg-deep: #080d1a;
+    --bg-panel: #0d1526;
+    --bg-card: #111d35;
+    --bg-elevated: #162240;
+    --accent-cyan: #00e5ff;
+    --accent-orange: #ff6b35;
+    --accent-red: #ff3366;
+    --accent-green: #00ff88;
+    --accent-yellow: #ffd700;
+    --accent-purple: #a855f7;
+    --text-primary: #e8f4fd;
+    --text-secondary: #7a9cc4;
+    --text-dim: #3a5a7a;
+    --border: rgba(0,229,255,0.12);
+    --border-hot: rgba(255,107,53,0.3);
+    --glow-cyan: 0 0 20px rgba(0,229,255,0.3);
+    --glow-orange: 0 0 20px rgba(255,107,53,0.4);
+    --glow-red: 0 0 20px rgba(255,51,102,0.4);
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg-void);
+    color: var(--text-primary);
+    font-family: 'JetBrains Mono', monospace;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Animated grid background */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(0,229,255,0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,229,255,0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  /* Ambient glow */
+  body::after {
+    content: '';
+    position: fixed;
+    top: -200px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 800px;
+    height: 400px;
+    background: radial-gradient(ellipse, rgba(0,80,160,0.15) 0%, transparent 70%);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .app {
+    position: relative;
+    z-index: 1;
+    max-width: 1600px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+
+  /* ─── HEADER ─── */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 20px 0 30px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 28px;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  .header-left { display: flex; align-items: center; gap: 16px; }
+
+  .logo-badge {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: linear-gradient(135deg, rgba(0,229,255,0.1), rgba(0,80,160,0.2));
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+  }
+
+  .logo-icon {
+    width: 32px; height: 32px;
+    background: conic-gradient(from 0deg, var(--accent-cyan), var(--accent-purple), var(--accent-cyan));
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    animation: spin 8s linear infinite;
+    flex-shrink: 0;
+  }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .header-title h1 {
+    font-family: 'Syne', sans-serif;
+    font-size: 1.4rem;
+    font-weight: 800;
+    background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    letter-spacing: -0.5px;
+  }
+
+  .header-title p {
+    font-size: 0.65rem;
+    color: var(--text-secondary);
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    margin-top: 2px;
+  }
+
+  .header-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+  .live-indicator {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(0,255,136,0.08);
+    border: 1px solid rgba(0,255,136,0.2);
+    padding: 6px 12px;
+    border-radius: 20px;
+    font-size: 0.72rem;
+    color: var(--accent-green);
+    letter-spacing: 1px;
+  }
+
+  .live-dot {
+    width: 7px; height: 7px;
+    background: var(--accent-green);
+    border-radius: 50%;
+    animation: pulse 1.4s ease infinite;
+    box-shadow: 0 0 8px var(--accent-green);
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.7); }
+  }
+
+  .time-display {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 6px;
+  }
+
+  #clock { color: var(--accent-cyan); }
+
+  /* ─── ALERT BANNER ─── */
+  .alert-banner {
+    background: linear-gradient(135deg, rgba(255,51,102,0.1), rgba(255,107,53,0.08));
+    border: 1px solid rgba(255,51,102,0.3);
+    border-left: 3px solid var(--accent-red);
+    border-radius: 8px;
+    padding: 12px 18px;
+    margin-bottom: 24px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 0.78rem;
+    animation: alertSlide 0.5s ease;
+  }
+
+  @keyframes alertSlide { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: none; } }
+
+  .alert-icon { color: var(--accent-red); font-size: 1rem; flex-shrink: 0; }
+  .alert-text { color: var(--text-primary); }
+  .alert-text span { color: var(--accent-red); font-weight: 500; }
+  .alert-tag {
+    margin-left: auto;
+    background: rgba(255,51,102,0.15);
+    color: var(--accent-red);
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 0.65rem;
+    letter-spacing: 1px;
+    white-space: nowrap;
+  }
+
+  /* ─── KPI ROW ─── */
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 14px;
+    margin-bottom: 26px;
+  }
+
+  .kpi-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+    position: relative;
+    overflow: hidden;
+    transition: border-color 0.3s, transform 0.2s;
+    cursor: default;
+  }
+
+  .kpi-card:hover { transform: translateY(-2px); }
+
+  .kpi-card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: var(--kpi-color, var(--accent-cyan));
+  }
+
+  .kpi-card.alert { border-color: rgba(255,51,102,0.35); --kpi-color: var(--accent-red); }
+  .kpi-card.warn  { border-color: rgba(255,107,53,0.35); --kpi-color: var(--accent-orange); }
+  .kpi-card.ok    { border-color: rgba(0,255,136,0.25);  --kpi-color: var(--accent-green); }
+  .kpi-card.info  { border-color: rgba(0,229,255,0.25);  --kpi-color: var(--accent-cyan); }
+  .kpi-card.purple{ border-color: rgba(168,85,247,0.25); --kpi-color: var(--accent-purple); }
+
+  .kpi-label { font-size: 0.62rem; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 1.5px; margin-bottom: 8px; }
+  .kpi-value { font-family: 'Syne', sans-serif; font-size: 1.8rem; font-weight: 700; color: var(--kpi-color, var(--accent-cyan)); line-height: 1; }
+  .kpi-unit  { font-size: 0.7rem; color: var(--text-secondary); margin-left: 3px; }
+  .kpi-delta { font-size: 0.68rem; margin-top: 6px; }
+  .kpi-delta.up   { color: var(--accent-red); }
+  .kpi-delta.down { color: var(--accent-green); }
+  .kpi-delta.flat { color: var(--text-secondary); }
+
+  /* ─── MAIN GRID ─── */
+  .main-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 380px;
+    gap: 18px;
+    margin-bottom: 20px;
+  }
+
+  @media (max-width: 1200px) { .main-grid { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 800px)  { .main-grid { grid-template-columns: 1fr; } }
+
+  /* ─── PANELS ─── */
+  .panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(0,229,255,0.03);
+  }
+
+  .panel-title {
+    font-family: 'Syne', sans-serif;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--accent-cyan);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .panel-title-dot {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--accent-cyan);
+    box-shadow: var(--glow-cyan);
+    animation: pulse 2s infinite;
+  }
+
+  .panel-badge {
+    font-size: 0.65rem;
+    padding: 3px 10px;
+    border-radius: 12px;
+    background: rgba(0,229,255,0.1);
+    color: var(--accent-cyan);
+    border: 1px solid rgba(0,229,255,0.2);
+    letter-spacing: 0.5px;
+  }
+
+  .panel-badge.red { background: rgba(255,51,102,0.1); color: var(--accent-red); border-color: rgba(255,51,102,0.2); }
+  .panel-badge.orange { background: rgba(255,107,53,0.1); color: var(--accent-orange); border-color: rgba(255,107,53,0.2); }
+  .panel-badge.green { background: rgba(0,255,136,0.1); color: var(--accent-green); border-color: rgba(0,255,136,0.2); }
+
+  .panel-body { padding: 18px; }
+
+  /* ─── LATENCY HISTOGRAM ─── */
+  .histogram-container { position: relative; height: 200px; }
+
+  .histogram-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .percentile-markers {
+    display: flex;
+    gap: 12px;
+    margin-top: 12px;
+    flex-wrap: wrap;
+  }
+
+  .pct-marker {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.68rem;
+    color: var(--text-secondary);
+  }
+
+  .pct-line { width: 20px; height: 2px; border-radius: 1px; }
+  .pct-val { color: var(--text-primary); font-weight: 500; }
+
+  /* ─── WATERFALL CHART ─── */
+  .waterfall-container {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    height: 260px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--text-dim) transparent;
+  }
+
+  .waterfall-row {
+    display: grid;
+    grid-template-columns: 120px 1fr 60px;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.68rem;
+  }
+
+  .wf-label { color: var(--text-secondary); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+
+  .wf-bar-track {
+    height: 20px;
+    background: rgba(255,255,255,0.04);
+    border-radius: 3px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .wf-bar {
+    height: 100%;
+    border-radius: 3px;
+    position: absolute;
+    transition: width 0.6s ease;
+  }
+
+  .wf-val { color: var(--text-primary); text-align: right; font-weight: 500; }
+
+  /* ─── EVENT FEED ─── */
+  .event-feed {
+    height: 340px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--text-dim) transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .event-item {
+    display: grid;
+    grid-template-columns: 28px 1fr auto;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.04);
+    font-size: 0.68rem;
+    line-height: 1.4;
+    animation: eventIn 0.4s ease;
+    transition: background 0.2s;
+  }
+
+  .event-item:hover { background: rgba(255,255,255,0.04); }
+
+  @keyframes eventIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+
+  .event-icon {
+    width: 22px; height: 22px;
+    border-radius: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .event-icon.sched  { background: rgba(255,107,53,0.15); }
+  .event-icon.tcp    { background: rgba(255,51,102,0.15); }
+  .event-icon.mem    { background: rgba(168,85,247,0.15); }
+  .event-icon.ok     { background: rgba(0,255,136,0.12); }
+  .event-icon.net    { background: rgba(0,229,255,0.12); }
+  .event-icon.buf    { background: rgba(255,215,0,0.12); }
+
+  .event-body .ev-title { color: var(--text-primary); font-weight: 500; margin-bottom: 2px; }
+  .event-body .ev-detail { color: var(--text-secondary); font-size: 0.63rem; }
+  .event-body .ev-pod { color: var(--accent-cyan); }
+
+  .event-time { color: var(--text-dim); font-size: 0.62rem; white-space: nowrap; }
+
+  .event-severity {
+    display: inline-block;
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    margin-top: 4px;
+  }
+
+  /* ─── BOTTOM GRID ─── */
+  .bottom-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 18px;
+    margin-bottom: 20px;
+  }
+
+  @media (max-width: 1000px) { .bottom-grid { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 650px)  { .bottom-grid { grid-template-columns: 1fr; } }
+
+  /* ─── SPARKLINE ─── */
+  .sparkline-group { display: flex; flex-direction: column; gap: 10px; }
+
+  .spark-row {
+    display: grid;
+    grid-template-columns: 110px 1fr 55px;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.68rem;
+  }
+
+  .spark-label { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .spark-canvas { width: 100%; height: 32px; display: block; }
+
+  .spark-val { text-align: right; }
+  .spark-val.critical { color: var(--accent-red); font-weight: 700; }
+  .spark-val.warn     { color: var(--accent-orange); }
+  .spark-val.ok       { color: var(--accent-green); }
+
+  /* ─── POD MAP ─── */
+  .pod-grid-container {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(70px, 1fr));
+    gap: 8px;
+    padding: 4px;
+  }
+
+  .pod-node {
+    aspect-ratio: 1;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: transform 0.2s, box-shadow 0.2s;
+    font-size: 0.58rem;
+    text-align: center;
+    padding: 6px 4px;
+    border: 1px solid transparent;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .pod-node:hover { transform: scale(1.08); z-index: 2; }
+
+  .pod-node.healthy {
+    background: rgba(0,255,136,0.07);
+    border-color: rgba(0,255,136,0.2);
+    color: var(--accent-green);
+  }
+
+  .pod-node.degraded {
+    background: rgba(255,107,53,0.1);
+    border-color: rgba(255,107,53,0.3);
+    color: var(--accent-orange);
+  }
+
+  .pod-node.critical {
+    background: rgba(255,51,102,0.1);
+    border-color: rgba(255,51,102,0.35);
+    color: var(--accent-red);
+    animation: critFlash 1.5s ease infinite;
+  }
+
+  @keyframes critFlash {
+    0%, 100% { box-shadow: none; }
+    50% { box-shadow: 0 0 12px rgba(255,51,102,0.4); }
+  }
+
+  .pod-node.throttled {
+    background: rgba(255,215,0,0.07);
+    border-color: rgba(255,215,0,0.25);
+    color: var(--accent-yellow);
+  }
+
+  .pod-icon { font-size: 1.1rem; }
+
+  .pod-name { font-size: 0.54rem; color: inherit; opacity: 0.8; max-width: 60px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .pod-latency { font-size: 0.62rem; font-weight: 700; }
+
+  /* ─── CAUSE TABLE ─── */
+  .cause-table { width: 100%; border-collapse: collapse; font-size: 0.7rem; }
+
+  .cause-table th {
+    text-align: left;
+    font-size: 0.6rem;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    padding: 0 8px 10px;
+    font-weight: 500;
+  }
+
+  .cause-table td {
+    padding: 8px 8px;
+    border-bottom: 1px solid rgba(255,255,255,0.04);
+    vertical-align: middle;
+    color: var(--text-secondary);
+  }
+
+  .cause-table tr:last-child td { border-bottom: none; }
+  .cause-table tr:hover td { background: rgba(255,255,255,0.02); color: var(--text-primary); }
+
+  .cause-name { color: var(--text-primary) !important; display: flex; align-items: center; gap: 7px; }
+  .cause-icon { font-size: 1rem; }
+
+  .impact-bar {
+    height: 6px;
+    border-radius: 3px;
+    background: rgba(255,255,255,0.06);
+    position: relative;
+    width: 80px;
+    overflow: hidden;
+  }
+
+  .impact-fill {
+    height: 100%;
+    border-radius: 3px;
+    position: absolute;
+    top: 0; left: 0;
+    transition: width 0.8s ease;
+  }
+
+  .severity-badge {
+    display: inline-block;
+    font-size: 0.58rem;
+    padding: 2px 8px;
+    border-radius: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    font-weight: 600;
+  }
+
+  .sev-critical { background: rgba(255,51,102,0.15); color: var(--accent-red); border: 1px solid rgba(255,51,102,0.2); }
+  .sev-high     { background: rgba(255,107,53,0.15); color: var(--accent-orange); border: 1px solid rgba(255,107,53,0.2); }
+  .sev-medium   { background: rgba(255,215,0,0.1);   color: var(--accent-yellow); border: 1px solid rgba(255,215,0,0.2); }
+  .sev-low      { background: rgba(0,229,255,0.1);   color: var(--accent-cyan);   border: 1px solid rgba(0,229,255,0.2); }
+
+  /* ─── EBPF TRACE VIEW ─── */
+  .trace-stack {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    height: 200px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--text-dim) transparent;
+  }
+
+  .trace-line {
+    display: grid;
+    grid-template-columns: 55px 90px 1fr 60px;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    transition: background 0.15s;
+    cursor: default;
+    align-items: center;
+  }
+
+  .trace-line:hover { background: rgba(255,255,255,0.04); }
+
+  .tr-pid   { color: var(--accent-purple); }
+  .tr-func  { color: var(--accent-cyan); }
+  .tr-ctx   { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tr-lat   { text-align: right; font-weight: 600; }
+  .tr-lat.hot { color: var(--accent-red); }
+  .tr-lat.warm { color: var(--accent-orange); }
+  .tr-lat.cool { color: var(--accent-green); }
+
+  /* ─── MITIGATION PANEL ─── */
+  .mitigation-list { display: flex; flex-direction: column; gap: 10px; }
+
+  .mit-item {
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-left: 3px solid var(--mit-color, var(--accent-cyan));
+    border-radius: 0 8px 8px 0;
+    padding: 10px 14px;
+    font-size: 0.7rem;
+    transition: background 0.2s;
+    cursor: default;
+  }
+
+  .mit-item:hover { background: rgba(255,255,255,0.04); }
+
+  .mit-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .mit-title { color: var(--text-primary); font-weight: 500; font-size: 0.72rem; }
+  .mit-status { font-size: 0.6rem; text-transform: uppercase; letter-spacing: 1px; }
+  .mit-desc { color: var(--text-secondary); line-height: 1.5; }
+  .mit-code { font-family: 'JetBrains Mono', monospace; font-size: 0.6rem; color: var(--accent-cyan); background: rgba(0,229,255,0.06); padding: 2px 6px; border-radius: 3px; display: inline-block; margin-top: 4px; }
+
+  /* ─── FOOTER ─── */
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 0 8px;
+    border-top: 1px solid var(--border);
+    font-size: 0.65rem;
+    color: var(--text-dim);
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .footer-links { display: flex; gap: 16px; }
+  .footer-tag { color: var(--accent-cyan); }
+
+  /* ─── TABS ─── */
+  .tabs { display: flex; gap: 4px; margin-bottom: 14px; flex-wrap: wrap; }
+
+  .tab-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 0.68rem;
+    font-family: 'JetBrains Mono', monospace;
+    cursor: pointer;
+    transition: all 0.2s;
+    letter-spacing: 0.5px;
+  }
+
+  .tab-btn:hover { border-color: var(--accent-cyan); color: var(--text-primary); }
+  .tab-btn.active { background: rgba(0,229,255,0.1); border-color: var(--accent-cyan); color: var(--accent-cyan); }
+
+  /* ─── TOOLTIP ─── */
+  .tooltip {
+    position: fixed;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 0.7rem;
+    color: var(--text-primary);
+    pointer-events: none;
+    z-index: 9999;
+    opacity: 0;
+    transition: opacity 0.15s;
+    max-width: 220px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+  }
+
+  /* ─── MINI NETWORK MAP ─── */
+  .network-canvas { width: 100%; height: 200px; display: block; }
+
+  /* ─── SCROLLBAR STYLES ─── */
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--text-dim); border-radius: 2px; }
+</style>
+</head>
+<body>
+
+<div class="app">
+
+  <!-- HEADER -->
+  <header>
+    <div class="header-left">
+      <div class="logo-badge">
+        <div class="logo-icon">⬡</div>
+        <div class="header-title">
+          <h1>K8s eBPF Observatory</h1>
+          <p>Tail Latency Intelligence Platform</p>
+        </div>
+      </div>
+    </div>
+    <div class="header-right">
+      <div class="live-indicator">
+        <div class="live-dot"></div>
+        eBPF LIVE
+      </div>
+      <div class="time-display">
+        Cluster: <span style="color:var(--accent-cyan)">prod-k8s-us-east1</span> &nbsp;|&nbsp; <span id="clock">--:--:--</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ALERT BANNER -->
+  <div class="alert-banner">
+    <span class="alert-icon">⚠</span>
+    <div class="alert-text">
+      <span>SLO VIOLATION</span> — pod <span>payment-svc-7f8d9b-xk2</span> p99 latency is <span>847ms</span> (threshold: 200ms). eBPF trace reveals <span>TCP retransmission storm</span> on eth0 + scheduler preemption (CFS delay: 38ms avg).
+    </div>
+    <div class="alert-tag">P0 · ACTIVE</div>
+  </div>
+
+  <!-- KPI ROW -->
+  <div class="kpi-row">
+    <div class="kpi-card alert">
+      <div class="kpi-label">P99 Latency</div>
+      <div class="kpi-value" id="kpi-p99">847<span class="kpi-unit">ms</span></div>
+      <div class="kpi-delta up" id="delta-p99">▲ +624ms vs baseline</div>
+    </div>
+    <div class="kpi-card warn">
+      <div class="kpi-label">P95 Latency</div>
+      <div class="kpi-value" id="kpi-p95">312<span class="kpi-unit">ms</span></div>
+      <div class="kpi-delta up" id="delta-p95">▲ +180ms vs baseline</div>
+    </div>
+    <div class="kpi-card ok">
+      <div class="kpi-label">P50 Latency</div>
+      <div class="kpi-value" id="kpi-p50">18<span class="kpi-unit">ms</span></div>
+      <div class="kpi-delta flat" id="delta-p50">→ nominal</div>
+    </div>
+    <div class="kpi-card alert">
+      <div class="kpi-label">TCP Retrans</div>
+      <div class="kpi-value" id="kpi-retrans">4.7<span class="kpi-unit">%</span></div>
+      <div class="kpi-delta up" id="delta-retrans">▲ +3.9% (storm)</div>
+    </div>
+    <div class="kpi-card warn">
+      <div class="kpi-label">Sched Delay</div>
+      <div class="kpi-value" id="kpi-sched">38<span class="kpi-unit">ms</span></div>
+      <div class="kpi-delta up" id="delta-sched">▲ CFS contention</div>
+    </div>
+    <div class="kpi-card info">
+      <div class="kpi-label">Socket Buf</div>
+      <div class="kpi-value" id="kpi-buf">87<span class="kpi-unit">%</span></div>
+      <div class="kpi-delta up" id="delta-buf">▲ near saturation</div>
+    </div>
+    <div class="kpi-card purple">
+      <div class="kpi-label">SLO Budget</div>
+      <div class="kpi-value" id="kpi-slo">14<span class="kpi-unit">%</span></div>
+      <div class="kpi-delta up" id="delta-slo">▼ 86% consumed</div>
+    </div>
+    <div class="kpi-card info">
+      <div class="kpi-label">Active Pods</div>
+      <div class="kpi-value" id="kpi-pods">24<span class="kpi-unit"></span></div>
+      <div class="kpi-delta flat" id="delta-pods">3 degraded, 1 critical</div>
+    </div>
+  </div>
+
+  <!-- MAIN GRID -->
+  <div class="main-grid">
+
+    <!-- Latency Distribution -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Latency Distribution (eBPF kprobes)</div>
+        <span class="panel-badge red">P99 VIOLATION</span>
+      </div>
+      <div class="panel-body">
+        <div class="histogram-container">
+          <canvas id="histCanvas" class="histogram-canvas"></canvas>
+        </div>
+        <div class="percentile-markers">
+          <div class="pct-marker"><div class="pct-line" style="background:#00ff88"></div>P50: <span class="pct-val">18ms</span></div>
+          <div class="pct-marker"><div class="pct-line" style="background:#ffd700"></div>P75: <span class="pct-val">45ms</span></div>
+          <div class="pct-marker"><div class="pct-line" style="background:#ff6b35"></div>P95: <span class="pct-val">312ms</span></div>
+          <div class="pct-marker"><div class="pct-line" style="background:#ff3366"></div>P99: <span class="pct-val">847ms</span></div>
+          <div class="pct-marker"><div class="pct-line" style="background:#a855f7"></div>P99.9: <span class="pct-val">2.1s</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Waterfall / Span Breakdown -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Kernel Delay Waterfall</div>
+        <span class="panel-badge orange">payment-svc</span>
+      </div>
+      <div class="panel-body">
+        <div class="waterfall-container" id="waterfall"></div>
+      </div>
+    </div>
+
+    <!-- eBPF Event Feed -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>eBPF Event Stream</div>
+        <span class="panel-badge">LIVE</span>
+      </div>
+      <div class="panel-body" style="padding:12px">
+        <div class="event-feed" id="eventFeed"></div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- BOTTOM GRID -->
+  <div class="bottom-grid">
+
+    <!-- Pod Health Map -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Pod Latency Map</div>
+        <span class="panel-badge">24 pods</span>
+      </div>
+      <div class="panel-body">
+        <div class="pod-grid-container" id="podGrid"></div>
+      </div>
+    </div>
+
+    <!-- Root Cause Analysis Table -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Root Cause Analysis</div>
+        <span class="panel-badge red">6 causes</span>
+      </div>
+      <div class="panel-body">
+        <table class="cause-table" id="causeTable">
+          <thead>
+            <tr>
+              <th>Cause</th>
+              <th>Impact</th>
+              <th>Sev</th>
+              <th>Δ Lat</th>
+            </tr>
+          </thead>
+          <tbody id="causeBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- eBPF Kernel Trace -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Kernel Trace (kretprobe)</div>
+        <span class="panel-badge green">eBPF</span>
+      </div>
+      <div class="panel-body">
+        <div style="display:grid; grid-template-columns: 55px 90px 1fr 60px; gap:8px; font-size:0.6rem; color:var(--text-dim); margin-bottom:6px; padding: 0 6px;">
+          <span>PID</span><span>FUNC</span><span>CONTEXT</span><span style="text-align:right">LAT</span>
+        </div>
+        <div class="trace-stack" id="traceStack"></div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- SECOND ROW -->
+  <div class="bottom-grid">
+
+    <!-- Per-service Sparklines -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Service P99 Trend (5m)</div>
+        <span class="panel-badge">realtime</span>
+      </div>
+      <div class="panel-body">
+        <div class="sparkline-group" id="sparkGroup"></div>
+      </div>
+    </div>
+
+    <!-- Network Topology -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Service Mesh Topology</div>
+        <span class="panel-badge red">hot-path</span>
+      </div>
+      <div class="panel-body" style="padding:10px">
+        <canvas id="netCanvas" class="network-canvas"></canvas>
+      </div>
+    </div>
+
+    <!-- Mitigations -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title"><div class="panel-title-dot"></div>Mitigation Playbook</div>
+        <span class="panel-badge orange">4 actions</span>
+      </div>
+      <div class="panel-body">
+        <div class="mitigation-list" id="mitigations"></div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="footer">
+    <div>K8s eBPF Observatory &nbsp;•&nbsp; <span class="footer-tag">kernel 6.1.x</span> &nbsp;•&nbsp; BPF Type Format (BTF) enabled &nbsp;•&nbsp; tracepoints + kprobes + tc_redirect</div>
+    <div class="footer-links">
+      <span>Cilium eBPF</span>
+      <span>·</span>
+      <span>bpftrace</span>
+      <span>·</span>
+      <span>libbpf</span>
+    </div>
+  </div>
+
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+// ─── CLOCK ───
+function updateClock() {
+  const now = new Date();
+  document.getElementById('clock').textContent = now.toLocaleTimeString('en-US', { hour12: false });
+}
+setInterval(updateClock, 1000);
+updateClock();
+
+// ─── UTILS ───
+function rand(min, max) { return Math.random() * (max - min) + min; }
+function randInt(min, max) { return Math.floor(rand(min, max + 1)); }
+function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+// ─── HISTOGRAM CANVAS ───
+function drawHistogram() {
+  const canvas = document.getElementById('histCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.parentElement.getBoundingClientRect();
+  canvas.width = rect.width * dpr;
+  canvas.height = 200 * dpr;
+  canvas.style.width = rect.width + 'px';
+  canvas.style.height = '200px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = 200;
+
+  // Bimodal distribution: bulk requests at low latency + long tail
+  const bins = [];
+  const labels = [];
+  const buckets = [2,5,8,10,15,20,30,50,80,120,200,300,500,800,1200,2000];
+  const counts  = [12,48,95,180,240,210,155,90,55,30,18,12,8,15,6,3]; // log-normal + tail spike
+
+  const maxC = Math.max(...counts);
+  const barW = (W - 40) / buckets.length;
+  const padL = 30, padB = 28, padT = 10;
+  const plotH = H - padB - padT;
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(0,229,255,0.05)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (plotH * i / 4);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  // Bars
+  counts.forEach((c, i) => {
+    const x = padL + i * barW;
+    const barH = (c / maxC) * plotH;
+    const y = padT + plotH - barH;
+
+    // Color based on latency range
+    let color;
+    if (buckets[i] < 20)       color = 'rgba(0,255,136,0.7)';
+    else if (buckets[i] < 100) color = 'rgba(255,215,0,0.7)';
+    else if (buckets[i] < 400) color = 'rgba(255,107,53,0.7)';
+    else                        color = 'rgba(255,51,102,0.8)';
+
+    ctx.fillStyle = color;
+    ctx.fillRect(x + 1, y, barW - 2, barH);
+
+    // Bar glow
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 4;
+    ctx.fillRect(x + 1, y, barW - 2, 2);
+    ctx.shadowBlur = 0;
+  });
+
+  // Percentile markers
+  const pctiles = [
+    { label: 'P50', bucket: 4,  color: '#00ff88' },
+    { label: 'P95', bucket: 11, color: '#ff6b35' },
+    { label: 'P99', bucket: 13, color: '#ff3366' },
+  ];
+
+  pctiles.forEach(p => {
+    const x = padL + p.bucket * barW + barW / 2;
+    ctx.strokeStyle = p.color;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = p.color;
+    ctx.font = '9px JetBrains Mono';
+    ctx.fillText(p.label, x - 10, padT + 10);
+  });
+
+  // X-axis labels (every other bucket)
+  ctx.fillStyle = 'rgba(122,156,196,0.7)';
+  ctx.font = '8.5px JetBrains Mono';
+  ctx.textAlign = 'center';
+  buckets.forEach((b, i) => {
+    if (i % 2 === 0) {
+      const x = padL + i * barW + barW / 2;
+      const label = b >= 1000 ? (b/1000) + 's' : b + 'ms';
+      ctx.fillText(label, x, H - 6);
+    }
+  });
+
+  // Y-axis
+  ctx.fillStyle = 'rgba(122,156,196,0.6)';
+  ctx.textAlign = 'right';
+  ctx.font = '8px JetBrains Mono';
+  ['0', '25%', '50%', '75%', '100%'].forEach((l, i) => {
+    const y = padT + plotH - (i * plotH / 4) + 3;
+    ctx.fillText(l, padL - 4, y);
+  });
+
+  // X-axis title
+  ctx.fillStyle = 'rgba(122,156,196,0.5)';
+  ctx.textAlign = 'center';
+  ctx.font = '9px JetBrains Mono';
+  ctx.fillText('Response Latency (log scale)', W / 2, H - 1);
+}
+
+// ─── WATERFALL ───
+const waterfallData = [
+  { label: 'tcp_sendmsg',        ms: 2.1,  max: 200, color: '#00e5ff' },
+  { label: 'sock_recvmsg',       ms: 3.4,  max: 200, color: '#00e5ff' },
+  { label: 'sched_switch (CFS)', ms: 38.2, max: 200, color: '#ff6b35' },
+  { label: 'sk_buff alloc',      ms: 1.8,  max: 200, color: '#00ff88' },
+  { label: 'tcp_retransmit',     ms: 182,  max: 200, color: '#ff3366' },
+  { label: 'ip_forward',         ms: 0.9,  max: 200, color: '#00e5ff' },
+  { label: 'page_fault (anon)',  ms: 4.3,  max: 200, color: '#a855f7' },
+  { label: 'sock_buf overflow',  ms: 52.0, max: 200, color: '#ffd700' },
+  { label: 'epoll_wait',         ms: 12.4, max: 200, color: '#00e5ff' },
+  { label: 'kernel preempt',     ms: 18.7, max: 200, color: '#ff6b35' },
+  { label: 'net_rx_action',      ms: 6.2,  max: 200, color: '#00e5ff' },
+  { label: 'tcp_ack_delay',      ms: 44.0, max: 200, color: '#ff3366' },
+];
+
+function renderWaterfall() {
+  const el = document.getElementById('waterfall');
+  el.innerHTML = '';
+  waterfallData.forEach(d => {
+    const pct = Math.min((d.ms / 200) * 100, 100);
+    const row = document.createElement('div');
+    row.className = 'waterfall-row';
+    row.innerHTML = `
+      <div class="wf-label" title="${d.label}">${d.label}</div>
+      <div class="wf-bar-track">
+        <div class="wf-bar" style="width:${pct}%;background:${d.color};opacity:0.75"></div>
+      </div>
+      <div class="wf-val" style="color:${d.ms > 50 ? '#ff3366' : d.ms > 15 ? '#ff6b35' : '#7a9cc4'}">${d.ms.toFixed(1)}ms</div>
+    `;
+    el.appendChild(row);
+  });
+}
+
+// ─── EVENT FEED ───
+const EVENT_TEMPLATES = [
+  { type: 'tcp',   icon: '⚡', title: 'TCP Retransmission', detail: 'seq=0x{hex} snd_cwnd=4 rtt=182ms', sev: 'critical' },
+  { type: 'sched', icon: '⏱', title: 'CFS Scheduler Preemption', detail: 'pid={pid} cpu={cpu} delay=38ms priority=120', sev: 'high' },
+  { type: 'buf',   icon: '📦', title: 'Socket Buffer Saturation', detail: 'sk_wmem_queued={wmem}KB > sk_sndbuf=4096KB', sev: 'high' },
+  { type: 'mem',   icon: '🧠', title: 'Anonymous Page Fault', detail: 'vaddr=0x{hex} latency=4.3ms mm_fault', sev: 'medium' },
+  { type: 'net',   icon: '🌐', title: 'XDP Packet Drop', detail: 'iface=eth0 reason=no_socket_found', sev: 'medium' },
+  { type: 'ok',    icon: '✓',  title: 'Probe Attached', detail: 'kretprobe/tcp_recvmsg pid={pid}', sev: 'info' },
+  { type: 'tcp',   icon: '🔁', title: 'TCP ACK Delay (Nagle)', detail: 'delayed_ack=40ms cork_enabled=true', sev: 'high' },
+  { type: 'sched', icon: '📌', title: 'CPU Throttle (cgroups)', detail: 'cpu.cfs_quota_us exceeded pod=payment-svc', sev: 'critical' },
+  { type: 'net',   icon: '🔀', title: 'IRQ Affinity Imbalance', detail: 'irq=32 cpu=0 queue_depth=1840', sev: 'medium' },
+  { type: 'buf',   icon: '⚠', title: 'Kernel Network Queue Delay', detail: 'net_rx_softirq budget=300 elapsed=8ms', sev: 'medium' },
+];
+
+const PODS = ['payment-svc-7f8d', 'auth-svc-3c2a', 'order-svc-9b1f', 'inventory-5d7e', 'notif-svc-2a4c'];
+
+let feedItems = [];
+function addEvent() {
+  const tpl = pick(EVENT_TEMPLATES);
+  const pod = pick(PODS);
+  const now = new Date();
+  const time = now.toLocaleTimeString('en-US', { hour12: false });
+  const detail = tpl.detail
+    .replace('{hex}', Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0'))
+    .replace('{pid}', randInt(1000, 65535))
+    .replace('{cpu}', randInt(0, 7))
+    .replace('{wmem}', randInt(3800, 5200));
+
+  const sevColors = { critical: '#ff3366', high: '#ff6b35', medium: '#ffd700', info: '#00e5ff' };
+  const item = { ...tpl, pod, time, detail, color: sevColors[tpl.sev] || '#7a9cc4' };
+
+  feedItems.unshift(item);
+  if (feedItems.length > 40) feedItems.pop();
+
+  const feed = document.getElementById('eventFeed');
+  const div = document.createElement('div');
+  div.className = 'event-item';
+  div.innerHTML = `
+    <div class="event-icon ${tpl.type}">${tpl.icon}</div>
+    <div class="event-body">
+      <div class="ev-title">${tpl.title}</div>
+      <div class="ev-detail"><span class="ev-pod">${pod}</span> · ${detail}</div>
+    </div>
+    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+      <div class="event-time">${time}</div>
+      <div class="event-severity" style="background:${item.color};box-shadow:0 0 6px ${item.color}"></div>
+    </div>
+  `;
+  feed.insertBefore(div, feed.firstChild);
+  while (feed.children.length > 20) feed.removeChild(feed.lastChild);
+}
+
+// ─── POD GRID ───
+const POD_DEFS = [
+  ...Array(12).fill(null).map((_, i) => ({
+    name: `api-${i+1}`, status: 'healthy', lat: `${randInt(8, 25)}ms`, icon: '◉'
+  })),
+  { name: 'pay-1', status: 'critical', lat: '847ms', icon: '◉' },
+  { name: 'pay-2', status: 'degraded', lat: '312ms', icon: '◉' },
+  { name: 'pay-3', status: 'degraded', lat: '178ms', icon: '◉' },
+  { name: 'pay-4', status: 'throttled', lat: '94ms', icon: '◉' },
+  ...Array(4).fill(null).map((_, i) => ({
+    name: `auth-${i+1}`, status: 'healthy', lat: `${randInt(5,20)}ms`, icon: '◉'
+  })),
+  ...Array(4).fill(null).map((_, i) => ({
+    name: `ord-${i+1}`, status: 'healthy', lat: `${randInt(12,35)}ms`, icon: '◉'
+  })),
+];
+
+function renderPodGrid() {
+  const grid = document.getElementById('podGrid');
+  grid.innerHTML = '';
+  POD_DEFS.forEach(p => {
+    const div = document.createElement('div');
+    div.className = `pod-node ${p.status}`;
+    div.innerHTML = `
+      <div class="pod-icon">${p.icon}</div>
+      <div class="pod-latency">${p.lat}</div>
+      <div class="pod-name">${p.name}</div>
+    `;
+    div.title = `${p.name}: ${p.lat} (${p.status})`;
+    grid.appendChild(div);
+  });
+}
+
+// ─── CAUSE TABLE ───
+const CAUSES = [
+  { name: 'TCP Retransmission', icon: '⚡', impact: 92, sev: 'critical', delta: '+182ms', color: '#ff3366' },
+  { name: 'CFS Sched Delay',    icon: '⏱', impact: 74, sev: 'critical', delta: '+38ms',  color: '#ff3366' },
+  { name: 'Socket Buf Saturation', icon:'📦',impact:61,sev: 'high',    delta: '+52ms',  color: '#ff6b35' },
+  { name: 'TCP ACK Delay',      icon: '🔁', impact: 55, sev: 'high',    delta: '+44ms',  color: '#ff6b35' },
+  { name: 'CPU Throttle (CFS)', icon: '🔒', impact: 42, sev: 'high',    delta: '+29ms',  color: '#ff6b35' },
+  { name: 'Page Fault (anon)',  icon: '🧠', impact: 18, sev: 'medium',  delta: '+4ms',   color: '#ffd700' },
+];
+
+function renderCauseTable() {
+  const body = document.getElementById('causeBody');
+  body.innerHTML = '';
+  CAUSES.forEach(c => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td class="cause-name"><span class="cause-icon">${c.icon}</span>${c.name}</td>
+      <td>
+        <div class="impact-bar">
+          <div class="impact-fill" style="width:${c.impact}%;background:${c.color}"></div>
+        </div>
+      </td>
+      <td><span class="severity-badge sev-${c.sev}">${c.sev}</span></td>
+      <td style="color:${c.color};font-weight:600">${c.delta}</td>
+    `;
+    body.appendChild(tr);
+  });
+}
+
+// ─── KERNEL TRACE ───
+const TRACE_FUNCS = [
+  'tcp_sendmsg', 'tcp_recvmsg', 'tcp_retransmit_skb', 'sock_recvmsg',
+  'inet_sendmsg', '__tcp_push_pending_frames', 'sk_stream_wait_memory',
+  'schedule', '__cond_resched', 'sched_wakeup', 'ep_poll',
+  'net_rx_action', 'napi_gro_receive', 'ip_rcv', 'tcp_v4_rcv',
+  'page_fault', 'handle_mm_fault', 'sock_alloc_send_skb',
+  'tcp_ack', 'tcp_cleanup_rbuf',
+];
+
+const CONTEXTS = [
+  'payment-svc/eth0', 'payment-svc/tcp:5432', 'kthread/ksoftirqd',
+  'payment-svc/sk:0xffff8a', 'cfs/sched_class', 'payment-svc/epoll',
+  'mm/anon_vma', 'payment-svc/socket', 'napi/poll', 'payment-svc/tcp',
+];
+
+function addTraceEntry() {
+  const pid = randInt(10000, 65000);
+  const func = pick(TRACE_FUNCS);
+  const ctx = pick(CONTEXTS);
+  const lat = parseFloat(rand(0.1, 200).toFixed(2));
+  const latClass = lat > 50 ? 'hot' : lat > 10 ? 'warm' : 'cool';
+
+  const stack = document.getElementById('traceStack');
+  const div = document.createElement('div');
+  div.className = 'trace-line';
+  div.innerHTML = `
+    <span class="tr-pid">${pid}</span>
+    <span class="tr-func">${func}</span>
+    <span class="tr-ctx">${ctx}</span>
+    <span class="tr-lat ${latClass}">${lat}ms</span>
+  `;
+  stack.insertBefore(div, stack.firstChild);
+  while (stack.children.length > 40) stack.removeChild(stack.lastChild);
+}
+
+// ─── SPARKLINES ───
+const SERVICES = [
+  { name: 'payment-svc',   color: '#ff3366', values: [], critical: true },
+  { name: 'order-svc',     color: '#ff6b35', values: [], warn: true },
+  { name: 'auth-svc',      color: '#00ff88', values: [] },
+  { name: 'inventory-svc', color: '#00e5ff', values: [] },
+  { name: 'notification',  color: '#a855f7', values: [] },
+  { name: 'api-gateway',   color: '#ffd700', values: [] },
+];
+
+// Seed with historical data
+SERVICES.forEach(s => {
+  const base = s.critical ? 400 : s.warn ? 100 : rand(10, 40);
+  for (let i = 0; i < 60; i++) {
+    s.values.push(base + rand(-base * 0.2, base * 0.3) + (i > 45 && s.critical ? rand(200, 400) : 0));
+  }
+});
+
+function renderSparklines() {
+  const group = document.getElementById('sparkGroup');
+  group.innerHTML = '';
+
+  SERVICES.forEach(s => {
+    const cur = s.values[s.values.length - 1];
+    const valClass = cur > 200 ? 'critical' : cur > 80 ? 'warn' : 'ok';
+
+    const row = document.createElement('div');
+    row.className = 'spark-row';
+    row.innerHTML = `
+      <span class="spark-label">${s.name}</span>
+      <canvas class="spark-canvas" width="200" height="32"></canvas>
+      <span class="spark-val ${valClass}">${cur.toFixed(0)}ms</span>
+    `;
+    group.appendChild(row);
+
+    const canvas = row.querySelector('canvas');
+    const ctx = canvas.getContext('2d');
+    const W = 200, H = 32;
+    const vals = s.values.slice(-60);
+    const minV = Math.min(...vals), maxV = Math.max(...vals);
+    const range = maxV - minV || 1;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // Fill
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, s.color + '40');
+    grad.addColorStop(1, s.color + '00');
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = (i / (vals.length - 1)) * W;
+      const y = H - ((v - minV) / range) * (H - 4) - 2;
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // Line
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = (i / (vals.length - 1)) * W;
+      const y = H - ((v - minV) / range) * (H - 4) - 2;
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+}
+
+function updateSparklines() {
+  SERVICES.forEach(s => {
+    const last = s.values[s.values.length - 1];
+    const base = s.critical ? 600 : s.warn ? 80 : 20;
+    const noise = rand(-30, 30);
+    const drift = (base - last) * 0.05;
+    s.values.push(Math.max(1, last + noise + drift));
+    if (s.values.length > 300) s.values.shift();
+  });
+  renderSparklines();
+}
+
+// ─── NETWORK TOPOLOGY ───
+function drawNetwork() {
+  const canvas = document.getElementById('netCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.offsetWidth, H = 200;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const nodes = [
+    { id: 'client',    x: W * 0.08, y: H * 0.5,  label: 'Client',   color: '#7a9cc4', r: 16 },
+    { id: 'ingress',   x: W * 0.22, y: H * 0.5,  label: 'Ingress',  color: '#00e5ff', r: 18 },
+    { id: 'api-gw',    x: W * 0.38, y: H * 0.5,  label: 'API-GW',   color: '#00e5ff', r: 18 },
+    { id: 'pay-svc',   x: W * 0.56, y: H * 0.3,  label: 'Pay-Svc',  color: '#ff3366', r: 22 },
+    { id: 'auth-svc',  x: W * 0.56, y: H * 0.7,  label: 'Auth-Svc', color: '#00ff88', r: 18 },
+    { id: 'db',        x: W * 0.76, y: H * 0.3,  label: 'PG DB',    color: '#ff6b35', r: 18 },
+    { id: 'cache',     x: W * 0.76, y: H * 0.7,  label: 'Redis',    color: '#a855f7', r: 16 },
+    { id: 'kafka',     x: W * 0.92, y: H * 0.5,  label: 'Kafka',    color: '#ffd700', r: 16 },
+  ];
+
+  const edges = [
+    { from: 'client',   to: 'ingress',  lat: 12,  hot: false },
+    { from: 'ingress',  to: 'api-gw',   lat: 8,   hot: false },
+    { from: 'api-gw',   to: 'pay-svc',  lat: 847, hot: true  },
+    { from: 'api-gw',   to: 'auth-svc', lat: 15,  hot: false },
+    { from: 'pay-svc',  to: 'db',       lat: 182, hot: true  },
+    { from: 'pay-svc',  to: 'cache',    lat: 4,   hot: false },
+    { from: 'pay-svc',  to: 'kafka',    lat: 12,  hot: false },
+    { from: 'auth-svc', to: 'cache',    lat: 3,   hot: false },
+  ];
+
+  // Draw edges
+  const nodeMap = {};
+  nodes.forEach(n => nodeMap[n.id] = n);
+
+  edges.forEach(e => {
+    const a = nodeMap[e.from], b = nodeMap[e.to];
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.strokeStyle = e.hot ? 'rgba(255,51,102,0.7)' : 'rgba(0,229,255,0.2)';
+    ctx.lineWidth = e.hot ? 2.5 : 1;
+    if (e.hot) { ctx.shadowColor = '#ff3366'; ctx.shadowBlur = 8; }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Latency label
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    ctx.fillStyle = e.hot ? '#ff3366' : 'rgba(122,156,196,0.6)';
+    ctx.font = `${e.hot ? 'bold ' : ''}9px JetBrains Mono`;
+    ctx.textAlign = 'center';
+    ctx.fillText(e.lat < 1000 ? e.lat + 'ms' : (e.lat/1000).toFixed(1) + 's', mx, my - 5);
+  });
+
+  // Draw nodes
+  nodes.forEach(n => {
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+    ctx.fillStyle = n.color + '1a';
+    ctx.fill();
+    ctx.strokeStyle = n.color;
+    ctx.lineWidth = 1.5;
+    if (n.id === 'pay-svc' || n.id === 'db') {
+      ctx.shadowColor = n.color;
+      ctx.shadowBlur = 10;
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = n.color;
+    ctx.font = '8.5px JetBrains Mono';
+    ctx.textAlign = 'center';
+    ctx.fillText(n.label, n.x, n.y + n.r + 11);
+  });
+}
+
+// ─── MITIGATIONS ───
+const MITIGATIONS = [
+  {
+    color: '#ff3366',
+    status: 'URGENT',
+    statusColor: '#ff3366',
+    title: 'Tune TCP Retransmission Timeout',
+    desc: 'Set net.ipv4.tcp_retries2=5 and enable TCP_NODELAY on payment service sockets to eliminate Nagle algorithm delays.',
+    code: 'sysctl net.ipv4.tcp_retries2=5',
+  },
+  {
+    color: '#ff6b35',
+    status: 'ACTION',
+    statusColor: '#ff6b35',
+    title: 'Increase CFS CPU Quota',
+    desc: 'payment-svc pod is hitting cgroups CPU throttle. Raise cpu.limits from 500m to 1000m or add HPA rule.',
+    code: 'kubectl patch deploy payment-svc -p \'{"spec":{"template":{"spec":{"containers":[{"name":"payment","resources":{"limits":{"cpu":"1000m"}}}]}}}}\'',
+  },
+  {
+    color: '#ffd700',
+    status: 'RECOMMENDED',
+    statusColor: '#ffd700',
+    title: 'Increase Socket Buffer Sizes',
+    desc: 'sk_wmem_queued approaching sk_sndbuf limit. Increase net.core.wmem_max and tune per-socket via SO_SNDBUF.',
+    code: 'sysctl net.core.wmem_max=16777216',
+  },
+  {
+    color: '#a855f7',
+    status: 'MONITOR',
+    statusColor: '#a855f7',
+    title: 'Enable CPU Pinning for IRQ Affinity',
+    desc: 'Network IRQs competing with application threads on same CPUs. Configure irqbalance or pin NICs to dedicated cores.',
+    code: 'echo 02 > /proc/irq/32/smp_affinity',
+  },
+];
+
+function renderMitigations() {
+  const el = document.getElementById('mitigations');
+  el.innerHTML = '';
+  MITIGATIONS.forEach(m => {
+    const div = document.createElement('div');
+    div.className = 'mit-item';
+    div.style.setProperty('--mit-color', m.color);
+    div.innerHTML = `
+      <div class="mit-header">
+        <div class="mit-title">${m.title}</div>
+        <div class="mit-status" style="color:${m.statusColor}">${m.status}</div>
+      </div>
+      <div class="mit-desc">${m.desc}</div>
+      <div class="mit-code">${m.code.substring(0, 60)}${m.code.length > 60 ? '…' : ''}</div>
+    `;
+    el.appendChild(div);
+  });
+}
+
+// ─── KPI JITTER ───
+function jitterKPIs() {
+  const p99El = document.getElementById('kpi-p99');
+  const p95El = document.getElementById('kpi-p95');
+  const retEl = document.getElementById('kpi-retrans');
+  const schedEl = document.getElementById('kpi-sched');
+  const bufEl  = document.getElementById('kpi-buf');
+  const sloEl  = document.getElementById('kpi-slo');
+
+  const p99 = Math.max(600, 847 + rand(-40, 60));
+  const p95 = Math.max(200, 312 + rand(-20, 30));
+  const retr = Math.max(2, 4.7 + rand(-0.5, 0.8));
+  const sched = Math.max(25, 38 + rand(-5, 8));
+  const buf  = Math.min(99, Math.max(70, 87 + rand(-3, 4)));
+  const slo  = Math.max(5, 14 + rand(-3, 3));
+
+  p99El.innerHTML = `${p99.toFixed(0)}<span class="kpi-unit">ms</span>`;
+  p95El.innerHTML = `${p95.toFixed(0)}<span class="kpi-unit">ms</span>`;
+  retEl.innerHTML = `${retr.toFixed(1)}<span class="kpi-unit">%</span>`;
+  schedEl.innerHTML = `${sched.toFixed(0)}<span class="kpi-unit">ms</span>`;
+  bufEl.innerHTML  = `${buf.toFixed(0)}<span class="kpi-unit">%</span>`;
+  sloEl.innerHTML  = `${slo.toFixed(0)}<span class="kpi-unit">%</span>`;
+}
+
+// ─── INIT ───
+function init() {
+  drawHistogram();
+  renderWaterfall();
+  renderPodGrid();
+  renderCauseTable();
+  renderMitigations();
+  renderSparklines();
+  drawNetwork();
+
+  // Seed events
+  for (let i = 0; i < 12; i++) addEvent();
+  // Seed traces
+  for (let i = 0; i < 20; i++) addTraceEntry();
+
+  // Live updates
+  setInterval(addEvent, 1800);
+  setInterval(addTraceEntry, 900);
+  setInterval(jitterKPIs, 2200);
+  setInterval(updateSparklines, 2500);
+  setInterval(drawNetwork, 5000);
+}
+
+window.addEventListener('resize', () => {
+  drawHistogram();
+  drawNetwork();
+  renderSparklines();
+});
+
+window.addEventListener('load', init);
+</script>
+</body>
+</html>
